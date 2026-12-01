@@ -1,0 +1,8 @@
+{
+  "name": "Factory ERP & Manufacturing Management System",
+  "description": "Comprehensive multi-industry factory ERP: core inventory ledger, formula & BOM scaling, MRP, shop-floor execution, batch genealogy, quality, and costing.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

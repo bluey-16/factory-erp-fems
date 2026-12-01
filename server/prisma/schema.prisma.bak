@@ -1,0 +1,904 @@
+// B1 — Identity, Access Management & Audit (Phase B1; FEMS-PLAN-BACKEND-001 §7.1)
+//
+// Authority: BACKEND_PLAN_REVIEW.md (FEMS-REVIEW-BACKEND-001) — corrections REV-06,
+// REV-07, REV-15, REV-23, REV-24 and review action items 5–9 take precedence over
+// the original plan where they conflict. The review's normalised permission model,
+// append-only audit (DB privilege + trigger + ON DELETE SET NULL on userId), and
+// Session/RefreshToken rotation/reuse/revocation model are implemented here.
+//
+// Tenancy (D-2): single-tenant deployment with `companyId` carried on every table
+// so row-level scoping stays uniform; RLS can be layered later without schema change.
+// D-3 safe default: single company (id = the seeded company id) until currency/plant
+// identity is resolved. D-4: approval thresholds fail-safe (approval required for
+// sensitive postings until configured). D-6: system starts empty; opening balances
+// arrive via validated import when agreed (no default seed of stock).
+//
+// B0 proved the migration toolchain with an intentionally empty baseline migration.
+// This schema and its migration ARRIVE ADDITIVELY on top of that baseline — no
+// destructive reset, no drop of existing data (there is none yet), and no B2/B3
+// inventory entities (those arrive in B2/B3a against the reviewed Model B schema).
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ---------------------------------------------------------------------------
+// Enumerations
+// ---------------------------------------------------------------------------
+
+// Object types tracked by the audit event "entityType" dimension. Kept explicit
+// (enum) rather than a free string so the audit API and any future RLS/reporting
+// can filter precisely. The list is intentionally open for B2/B3 entities — add
+// values there, never remove or renumber existing ones (audit history references
+// these values by string).
+enum AuditObjectType {
+  UserAccount
+  UserCredentials
+  UserEmail
+  Session
+  RefreshToken
+  Role
+  Permission
+  RolePermission
+  PermissionScope
+  RoleAssignment
+  ApprovalThreshold
+  ApprovalRequest
+  ApprovalDecision
+  Notification
+  // B2 master data entities
+  Item
+  UnitOfMeasure
+  UnitConversion
+  Warehouse
+  Location
+  Supplier
+  DocumentSequence
+  FiscalPeriod
+  CompanySettings
+  Lot
+}
+
+// Security status of a principal (user or role) — soft lifecycle only; never
+// hard-deleted (PRD MD-009 lifecycle principle; review §3.1).
+enum SecurityStatus {
+  Active
+  Suspended
+  Disabled
+}
+
+// Session / refresh-token lifecycle.
+enum SessionStatus {
+  Active
+  Revoked
+  Expired
+  Replaced
+}
+
+// Approval threshold evaluation result (fail-safe default: APPROVAL_REQUIRED when
+// unconfigured — see REV-07 / D-4).
+enum ThresholdResult {
+  ApprovedAutomatically
+  ApprovalRequired
+  InsufficientRole
+}
+
+// ---------------------------------------------------------------------------
+// Tenant anchor (D-2 / D-3 safe default)
+// ---------------------------------------------------------------------------
+
+// A single Company row is seeded once and referenced by every B1 principal and
+// security object. Retain the column even if multi-tenancy is deferred; it is the
+// anchor for any future RLS or schema-per-tenant split and costs nothing now.
+model Company {
+  id        String   @id @default(cuid())
+  code      String   @unique @map("code") // e.g. "AST-MFG-01"
+  name      String
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  // B1 principals, sessions, audit, approvals, notifications all belong to a company.
+  userAccounts        UserAccount[]
+  roles               Role[]
+  sessions            Session[]
+  refreshTokens       RefreshToken[]
+  auditEvents         AuditEvent[]
+  approvalThresholds  ApprovalThreshold[]
+  approvalRequests    ApprovalRequest[]
+  notifications       Notification[]
+  factories           Factory[]
+  permissions         Permission[]
+  userRoleAssignments UserRoleAssignment[]
+  approvalDecisions   ApprovalDecision[]
+
+  // B2 master data
+  items               Item[]
+  unitOfMeasures      UnitOfMeasure[]
+  unitConversions     UnitConversion[]
+  warehouses          Warehouse[]
+  locations           Location[]
+  suppliers           Supplier[]
+  documentSequences   DocumentSequence[]
+  companySettings     CompanySettings[]
+  fiscalPeriods       FiscalPeriod[]
+  lots                Lot[]
+
+  @@map("companies")
+}
+
+// ---------------------------------------------------------------------------
+// Permission model — normalised (REVIEW REV-06)
+// ---------------------------------------------------------------------------
+//
+// Permission = named (module, action). RolePermission = per-role allowance.
+// PermissionScope = per-role, per-permission data scoping (company/factory/
+// warehouse/department). This replaces the plan's coarse boolean matrix
+// (canRead/canCreate/canApprove/canPost/canAdmin) which cannot express PRD
+// IAM-002 (scope by module, action, company, factory, warehouse, department) or
+// IAM-003 (separate create/submit/approve/post/reverse/view privileges).
+//
+// Action vocabulary (REVIEW §3.2 REV-06): the minimum action set required by the
+// PRD and by the corrected model. Add actions here rather than inventing ad-hoc
+// string claims in business modules — every backend authorisation check names an
+// action from this vocabulary.
+enum PermissionAction {
+  // Read-only visibility of a module/entity.
+  View
+  // Create new records.
+  Create
+  // Submit a record into a pending-approval workflow where one exists.
+  Submit
+  // Approve a record that is pending approval (approver role only).
+  Approve
+  // Post/commit a record so it takes effect in the ledger or workflow.
+  Post
+  // Reverse/cancel an already-posted record with a traceable reversal movement.
+  Reverse
+  // Adjust a record (inventory adjustment, threshold, etc.).
+  Adjust
+  // Export data out of the system.
+  Export
+  // Administrative management of the module itself (e.g. manage roles, permissions,
+  // thresholds, numbering sequences, fiscal periods).
+  Admin
+}
+
+model Permission {
+  id          String           @id @default(cuid())
+  code        String           @unique // e.g. "inventory.post", "user.admin"
+  module      String // e.g. "inventory", "user", "approval"
+  action      PermissionAction
+  name        String // human label
+  description String?
+  companyId   String
+  company     Company          @relation(fields: [companyId], references: [id], onDelete: Restrict)
+  createdAt   DateTime         @default(now()) @map("created_at")
+  updatedAt   DateTime         @updatedAt @map("updated_at")
+
+  grantedTo RolePermission[]
+
+  @@unique([companyId, module, action])
+  @@map("permissions")
+}
+
+model Role {
+  id           String         @id @default(cuid())
+  key          String         @unique // stable machine key, e.g. "factory_manager", "quality_inspector"
+  name         String
+  description  String?
+  status       SecurityStatus @default(Active) @map("status")
+  isSystemRole Boolean        @default(false) @map("is_system_role")
+  // System roles ship with the product and cannot be deleted (their key is reserved).
+  companyId    String
+  company      Company        @relation(fields: [companyId], references: [id], onDelete: Restrict)
+  createdAt    DateTime       @default(now()) @map("created_at")
+  updatedAt    DateTime       @updatedAt @map("updated_at")
+
+  grantedPermissions    RolePermission[]
+  assignedTo            UserRoleAssignment[]
+  authorisingThresholds ApprovalThreshold[]
+
+  @@map("roles")
+}
+
+// Per-role permission allowance. The same (role, permission) pair is unique within a
+// company so a role cannot be granted the same permission twice.
+model RolePermission {
+  id           String     @id @default(cuid())
+  roleId       String
+  role         Role       @relation(fields: [roleId], references: [id], onDelete: Cascade)
+  permissionId String
+  permission   Permission @relation(fields: [permissionId], references: [id], onDelete: Cascade)
+  allowed      Boolean    @default(true) @map("allowed")
+  createdAt    DateTime   @default(now()) @map("created_at")
+
+  scope PermissionScope?
+
+  @@unique([roleId, permissionId])
+  @@map("role_permissions")
+}
+
+// Data-scope grants for a (role, permission) pair. A scope row limits WHERE a granted
+// permission applies: e.g. "inventory.post" is allowed only for warehouseId = X.
+// ScopeType names the dimension being scoped; ScopeId is the PK of that dimension
+// (companyId when scoping to the whole tenant, factoryId, warehouseId, department).
+//
+// Not every permission needs a scope — scope is optional and additive. When no scope
+// row exists for a granted permission, the permission applies to the whole company
+// (subject to any module-level default-deny in the guard). This matches the review's
+// note that "scope rows are optional" and that the guard enforces default-deny.
+model PermissionScope {
+  id               String         @id @default(cuid())
+  rolePermissionId String         @unique
+  rolePermission   RolePermission @relation(fields: [rolePermissionId], references: [id], onDelete: Cascade)
+  scopeType        String // "company" | "factory" | "warehouse" | "department"
+  scopeId          String // the PK value of the scoped dimension
+  createdAt        DateTime       @default(now()) @map("created_at")
+
+  @@index([rolePermissionId])
+  @@map("permission_scopes")
+}
+
+// Assignment of a role to a user. A user may hold several roles; effective permissions
+// are the union of all granted permissions across assigned roles (REVIEW §6 PRD IAM-002
+// "roles may be combined"). Role assignment is itself an auditable security event.
+model UserRoleAssignment {
+  id         String      @id @default(cuid())
+  userId     String
+  user       UserAccount @relation(fields: [userId], references: [id], onDelete: Cascade)
+  roleId     String
+  role       Role        @relation(fields: [roleId], references: [id], onDelete: Cascade)
+  assignedAt DateTime    @default(now()) @map("assigned_at")
+  assignedBy String?     @map("assigned_by") // userId of the administrator who assigned it (denormalised for audit readability)
+  companyId  String
+  company    Company     @relation(fields: [companyId], references: [id], onDelete: Restrict)
+
+  @@unique([userId, roleId])
+  @@map("user_role_assignments")
+}
+
+// ---------------------------------------------------------------------------
+// User account — the principal (REVIEW REV-24; PRD IAM-001)
+// ---------------------------------------------------------------------------
+
+model UserAccount {
+  id        String  @id @default(cuid())
+  // Stable login identifier. Unique per company (a user belongs to exactly one company
+  // in the single-tenant model; multi-company users are a D-2/B2 concern).
+  username  String
+  email     String
+  fullName  String  @map("full_name")
+  companyId String
+  company   Company @relation(fields: [companyId], references: [id], onDelete: Restrict)
+
+  // Password is Argon2id-hashed (REVIEW REV-23; B0 PasswordService already implements
+  // the algorithm). Never stored plaintext; never returned from any endpoint.
+  passwordHash String? @map("password_hash")
+  passwordSalt String? @map("password_salt") // retained only if the hash provider requires it; otherwise null
+
+  status SecurityStatus @default(Active) @map("status")
+  // Soft lifecycle: active/suspended/disabled. Disabled users cannot authenticate.
+  // Suspended users cannot authenticate and their active sessions are revoked.
+
+  // Password policy / hygiene fields.
+  passwordChangedAt       DateTime? @map("password_changed_at")
+  passwordLastFailedAt    DateTime? @map("password_last_failed_at")
+  consecutiveFailedLogins Int       @default(0) @map("consecutive_failed_logins")
+  lockedUntil             DateTime? @map("locked_until") // for temporary account lockout after repeated failures
+
+  department String?
+  // In the single-tenant model the user's factory is the effective factory context unless
+  // a permission scope overrides it. FactoryId is denormalised for convenience and for any
+  // future warehouse-scope default.
+  factoryId  String?
+  factory    Factory? @relation(fields: [factoryId], references: [id], onDelete: SetNull)
+
+  emailVerified   Boolean   @default(false) @map("email_verified")
+  emailVerifiedAt DateTime? @map("email_verified_at")
+  lastLoginAt     DateTime? @map("last_login_at")
+  lastActiveAt    DateTime? @map("last_active_at")
+
+  // Assigned manager (for approval routing / SoD visibility). Denormalised name for
+  // audit readability; the FK is optional because not every user has a manager.
+  assignedManagerId   String? @map("assigned_manager_id")
+  assignedManagerName String? @map("assigned_manager_name")
+
+  // Notification preferences (in-app only in Phase 1 — REV-31 defers delivery tracking).
+  notifyApprovals        Boolean @default(true) @map("notify_approvals")
+  notifyLowStock         Boolean @default(true) @map("notify_low_stock")
+  notifyQualityAlerts    Boolean @default(true) @map("notify_quality_alerts")
+  notifyProductionDelays Boolean @default(true) @map("notify_production_delays")
+
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  // Relations
+  assignedRoles        UserRoleAssignment[]
+  sessions             Session[]
+  refreshTokens        RefreshToken[]
+  // Audit events the user performed. ON DELETE SET NULL: if an account is removed from
+  // active access, its historical audit rows keep their timestamp/correlation/context but
+  // the userId is nulled rather than cascading or blocking — REVIEW REV-15.
+  performedAuditEvents AuditEvent[]
+  approvalRequests     ApprovalRequest[]
+  approvalDecisions    ApprovalDecision[]
+  notifications        Notification[]
+
+  @@unique([companyId, username])
+  @@unique([companyId, email])
+  @@index([companyId, status])
+  @@index([companyId, email])
+  @@map("user_accounts")
+}
+
+// ---------------------------------------------------------------------------
+// Session & refresh tokens — rotation, reuse detection, revocation (REVIEW REV-24)
+// ---------------------------------------------------------------------------
+
+// An access session. A user may have several concurrent sessions (multiple devices).
+// Sessions are authoritative for "who is logged in where" and are the unit of revocation.
+model Session {
+  id        String      @id @default(cuid())
+  userId    String
+  user      UserAccount @relation(fields: [userId], references: [id], onDelete: Cascade)
+  companyId String
+  company   Company     @relation(fields: [companyId], references: [id], onDelete: Restrict)
+
+  // Access-token identifier (jti) carried inside the short-lived access JWT so the
+  // refresh/revoke paths can match an access token back to its session.
+  accessTokenJti      String        @unique @map("access_token_jti")
+  // Device fingerprint supplied by the client (browser/device descriptor) — purely
+  // informational for the user's session list; never used as a secret.
+  device              String?
+  ipAddress           String?
+  userAgent           String?
+  issuedAt            DateTime      @default(now()) @map("issued_at")
+  expiresAt           DateTime      @map("expires_at") // access token expiry (short-lived)
+  status              SessionStatus @default(Active) @map("status")
+  // When this session is rotated/replaced, the prior session's status moves to Replaced
+  // and replacedBySessionId points at the new session — this is how refresh reuse is detected
+  // (REVIEW REV-24: "detect refresh reuse and revoke the family").
+  replacedBySessionId String?       @unique @map("replaced_by_session_id")
+  replacedAt          DateTime?     @map("replaced_at")
+  revokedAt           DateTime?     @map("revoked_at")
+  revocationReason    String?       @map("revocation_reason")
+
+  refreshTokens RefreshToken[]
+
+  @@index([userId, status])
+  @@index([companyId, status])
+  @@index([accessTokenJti])
+  @@map("sessions")
+}
+
+// Refresh token. Stored hashed (never plaintext) and rotated on every use. A refresh
+// token is single-use: presenting a refresh token whose session has already been rotated
+// is a reuse signal and triggers family revocation (REVIEW REV-24).
+//
+// The refresh token is delivered to the client as an httpOnly, Secure, SameSite=Strict
+// cookie (REVIEW REV-23 CSRF note + §8 B1 scope). The value the client holds is a random
+// opaque token whose hash is stored here — the server never stores the client-visible token.
+model RefreshToken {
+  id        String  @id @default(cuid())
+  sessionId String  @unique
+  session   Session @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+  companyId String
+  company   Company @relation(fields: [companyId], references: [id], onDelete: Restrict)
+
+  // Hash of the client-visible refresh token value. Verification compares the hash of the
+  // presented value against this column (argon2 or sha256 of the random token — here we use
+  // a fast HMAC-style hash for the random token because the entropy is in the random value,
+  // not in a password). Stored so theft of the DB does not reveal valid refresh cookies.
+  tokenHash     String  @unique @map("token_hash")
+  // Random nonce used as the CSRF double-submit token for cookie-based refresh operations
+  // (REVIEW REV-23). Mirrored here so the CSRF token can be invalidated together with the
+  // refresh token on logout/rotation.
+  csrfTokenHash String? @unique @map("csrf_token_hash")
+
+  issuedAt          DateTime      @default(now()) @map("issued_at")
+  expiresAt         DateTime      @map("expires_at") // refresh token expiry (long-lived, e.g. 7d/30d)
+  status            SessionStatus @default(Active) @map("status")
+  // On rotation, the old refresh token is marked Replaced and pointed at the new one (family
+  // tracking for reuse detection).
+  replacedByTokenId String?       @unique @map("replaced_by_token_id")
+  replacedAt        DateTime?     @map("replaced_at")
+  revokedAt         DateTime?     @map("revoked_at")
+  revocationReason  String?       @map("revocation_reason")
+  userAccount       UserAccount?  @relation(fields: [userAccountId], references: [id])
+  userAccountId     String?
+
+  @@index([companyId, status])
+  @@map("refresh_tokens")
+}
+
+// ---------------------------------------------------------------------------
+// Audit — append-only (REVIEW REV-15; PRD IAM-006/007; NFR-006)
+// ---------------------------------------------------------------------------
+//
+// WORM enforcement is provided by TWO independent mechanisms (defence in depth):
+//   1. DB role privileges: the application role used at runtime holds INSERT and SELECT
+//      only on audit_events — never UPDATE or DELETE. This is the primary guarantee.
+//   2. A PostgreSQL BEFORE trigger that rejects any UPDATE or DELETE attempt on the table
+//      with an exception, so even a superuser mistake or a bug path is defended.
+//
+// userId is set ON DELETE SET NULL so removing a principal from active access never blocks
+// or cascades the audit history (REVIEW REV-15). The actor name is denormalised into the
+// event for readability independent of the user row.
+//
+// Hash chaining (prevHash/hash) is included and wired by the service so the UI's "WORM
+// Protected" claim is truthful; retention policy is configured later (D-8).
+//
+// Insertion for sensitive operations is done in the SAME transaction as the operation it
+// describes (REVIEW REV-15: "Audit insertion ... included in the same database transaction
+// wherever the operation and audit event are part of one business action").
+
+model AuditEvent {
+  id         String   @id @default(cuid())
+  companyId  String
+  company    Company  @relation(fields: [companyId], references: [id], onDelete: Restrict)
+  occurredAt DateTime @default(now()) @map("occurred_at") // UTC; business date derived by the business-clock service (REVIEW REV-25 placeholder)
+
+  // Actor
+  userId    String? @map("user_id") // ON DELETE SET NULL
+  actorName String  @map("actor_name") // denormalised for readability
+  // Acting session reference, when the event was caused by an authenticated request.
+  sessionId String? @map("session_id")
+
+  // Correlation / tracing (NFR-006)
+  correlationId String? @map("correlation_id")
+
+  // Network context (sanitised — never a secret)
+  ipAddress String? @map("ip_address")
+
+  // What happened
+  module     String           @map("module") // e.g. "auth", "user", "role", "approval", "session", "system"
+  action     String           @map("action") // e.g. "login", "login_failed", "logout", "create", "update", "suspend", "assign_role", "approve", "reject"
+  objectType AuditObjectType? @map("object_type")
+  objectId   String?          @map("object_id")
+  objectCode String?          @map("object_code")
+
+  // The business description (human readable, no secrets).
+  summary String @map("summary")
+  details Json?  @map("details") // before/after or structured context; never contains secrets
+
+  // Reason field for security-sensitive actions (password change, suspension, role assignment,
+  // revocation) so the history is self-explanatory.
+  reason String? @map("reason")
+
+  // Hash chain (REVIEW REV-15). prevHash = hash of the previous event by occurrence order;
+  // hash = hash of (id || occurredAt || ... || prevHash). Enabled by default so the "WORM
+  // Protected" claim is truthful; the service computes it in the same transaction.
+  prevHash String? @map("prev_hash")
+  hash     String  @map("hash")
+
+  createdAt     DateTime     @default(now()) @map("created_at")
+  userAccount   UserAccount? @relation(fields: [userAccountId], references: [id])
+  userAccountId String?
+
+  @@index([companyId, occurredAt])
+  @@index([companyId, userId, occurredAt])
+  @@index([companyId, objectType, objectId])
+  @@index([companyId, module, action, occurredAt])
+  @@index([correlationId])
+  @@map("audit_events")
+}
+
+// ---------------------------------------------------------------------------
+// Approvals — minimal B1 (PRD IAM-004/005/009; REVIEW REV-07 / D-4)
+// ---------------------------------------------------------------------------
+
+// A threshold configures whether a given (module, action) sensitive posting requires
+// approval and, if configured, which role can approve and the amount band. When no
+// threshold is configured for a sensitive action, the FAIL-SAFE default applies:
+// approval is REQUIRED (REVIEW REV-07 / D-4). This is enforced in the approval service,
+// not assumed.
+//
+// Thresholds are keyed by (companyId, module, action). The approverRoleId is the role
+// whose holders may approve requests of this type (SoD: the requester must not hold that
+// role — enforced in the service).
+model ApprovalThreshold {
+  id             String   @id @default(cuid())
+  companyId      String
+  company        Company  @relation(fields: [companyId], references: [id], onDelete: Restrict)
+  // The module the threshold applies to, e.g. "inventory", "procurement", "adjustment".
+  module         String
+  // The action that triggers the threshold evaluation, e.g. "post", "submit", "adjust".
+  action         String
+  // Fail-safe: when active = false OR no row exists for (module, action), approval is
+  // required (deny-by-default). When active = true AND configured, the amount bands apply.
+  active         Boolean  @default(true) @map("active")
+  // Amount bands (inclusive). null = unbounded on that side. For actions without an amount
+  // (e.g. a status change) these are ignored and approval is required when active.
+  minAmount      Decimal? @map("min_amount") @db.Decimal(12, 2)
+  maxAmount      Decimal? @map("max_amount") @db.Decimal(12, 2)
+  // Role whose holders may approve. When null AND active, any role granted
+  // "approval.approve" for the module may approve (falls back to a permission check).
+  approverRoleId String?
+  approverRole   Role?    @relation(fields: [approverRoleId], references: [id], onDelete: SetNull)
+  reasonRequired Boolean  @default(false) @map("reason_required")
+  createdAt      DateTime @default(now()) @map("created_at")
+  updatedAt      DateTime @updatedAt @map("updated_at")
+
+  requests ApprovalRequest[]
+
+  @@unique([companyId, module, action])
+  @@map("approval_thresholds")
+}
+
+// An approval request. References the thing being approved by a typed (module, objectType,
+// objectId) tuple rather than a polymorphic FK (REVIEW REV-04: no polymorphic references).
+// The actual entity FK is not stored here because B2/B3 entities do not exist at B1 time —
+// the request records WHAT is being approved by its type and id, and the business module
+// that owns the entity resolves it at decision time.
+//
+// Lifecycle: Draft → PendingApproval → Approved | Rejected | Cancelled. Decisions are
+// append-only (Decision rows), not updates to the request row, so the history of who
+// decided what and when is preserved (REVIEW REV-07/REV-06).
+model ApprovalRequest {
+  id        String  @id @default(cuid())
+  companyId String
+  company   Company @relation(fields: [companyId], references: [id], onDelete: Restrict)
+
+  // The thing being approved (typed, not polymorphic).
+  module     String          @map("module")
+  objectType AuditObjectType @map("object_type")
+  objectId   String          @map("object_id")
+  objectCode String?         @map("object_code")
+
+  requesterId String
+  requester   UserAccount @relation(fields: [requesterId], references: [id], onDelete: Cascade)
+  // Amount being approved (for amount-bearing actions). null for non-amount actions.
+  amount      Decimal?    @map("amount") @db.Decimal(12, 2)
+  currency    String?     @map("currency")
+
+  status                  String  @default("Draft") @map("status") // Draft | PendingApproval | Approved | Rejected | Cancelled
+  reason                  String? @map("reason") // requester's reason / comment
+  // SoD: who may NOT approve (typically the requester; may expand to department manager).
+  excludedApprovalRoleIds String? @map("excluded_approval_role_ids") // JSON array of role keys excluded by SoD
+
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+  // For display / notification: human-readable title of the thing being requested.
+  title     String?  @map("title")
+
+  decisions           ApprovalDecision[]
+  notifications       Notification[]
+  approvalThreshold   ApprovalThreshold? @relation(fields: [approvalThresholdId], references: [id])
+  approvalThresholdId String?
+
+  @@unique([companyId, module, objectType, objectId])
+  @@index([companyId, status, createdAt])
+  @@index([requesterId, status])
+  @@map("approval_requests")
+}
+
+// Append-only approval decisions. Each decision is a new row (not an update to the request),
+// recording who decided, what, when, and why. The request.status is derived from the latest
+// decision for display, but the decision history is the authority.
+model ApprovalDecision {
+  id        String          @id @default(cuid())
+  requestId String
+  request   ApprovalRequest @relation(fields: [requestId], references: [id], onDelete: Cascade)
+  companyId String
+  company   Company         @relation(fields: [companyId], references: [id], onDelete: Restrict)
+  deciderId String
+  decider   UserAccount     @relation(fields: [deciderId], references: [id], onDelete: Cascade)
+  decision  String          @map("decision") // Approve | Reject | Cancel
+  comment   String?         @map("comment")
+  reason    String?         @map("reason")
+  createdAt DateTime        @default(now()) @map("created_at")
+
+  @@index([requestId])
+  @@map("approval_decisions")
+}
+
+// ---------------------------------------------------------------------------
+// Notifications — in-app only (PRD WFA-001 subset; REVIEW REV-31 defers delivery)
+// ---------------------------------------------------------------------------
+
+// In-app notification persisted per user. Phase 1 provides persistence, read/unread, and
+// inbox-style listing only. Delivery tracking (attempts, email/SMS transports) is reserved
+// for the messaging phase and is NOT implemented here — REV-31. The Notification row exists
+// so in-app notifications from B1 (approval decisions, session revocation, password changes,
+// role changes) have somewhere to land.
+model Notification {
+  id        String      @id @default(cuid())
+  companyId String
+  company   Company     @relation(fields: [companyId], references: [id], onDelete: Restrict)
+  userId    String
+  user      UserAccount @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  category          String           @map("category") // e.g. "approval", "security", "system", "inventory"
+  severity          String           @default("info") @map("severity") // info | warning | error | critical
+  title             String
+  body              String
+  linkRoute         String?          @map("link_route") // e.g. "/approvals/123"
+  readAt            DateTime?        @map("read_at")
+  createdAt         DateTime         @default(now()) @map("created_at")
+  approvalRequest   ApprovalRequest? @relation(fields: [approvalRequestId], references: [id])
+  approvalRequestId String?
+
+  @@index([userId, readAt, createdAt])
+  @@index([userId, createdAt])
+  @@map("notifications")
+}
+
+// ---------------------------------------------------------------------------
+// Factory (denormalised reference for B1 user context / scope defaults)
+// D-3 leaves plant identity open; the factory row is seeded by B2. For B1 we only need
+// the table to exist so UserAccount.factoryId can reference something real if B2 has run.
+// If B2 has not run, factoryId on UserAccount is nullable and the guard falls back to the
+// company default context. This avoids a B1→B2 hard dependency.
+// ---------------------------------------------------------------------------
+
+model Factory {
+  id           String        @id @default(cuid())
+  code         String
+  name         String
+  companyId    String
+  company      Company       @relation(fields: [companyId], references: [id], onDelete: Restrict)
+  createdAt    DateTime      @default(now()) @map("created_at")
+  updatedAt    DateTime      @updatedAt @map("updated_at")
+  userAccounts UserAccount[]
+
+  @@unique([companyId, code])
+  @@map("factories")
+}
+
+// ============================================================================
+// B2 — Master Data (FEMS-PLAN-BACKEND-001 §7.2 + FEMS-REVIEW-BACKEND-001 corrections)
+// REV-10: Normalised UnitConversion (no JSON blob on Item)
+// REV-11: Lot holds immutable identity only; status lives on balance rows
+// REV-12: Single DocumentSequence entity
+// REV-25: CompanySettings includes timeZone for business clock
+// D-3 safe default: single currency (ETB), single company
+// D-5: English only; localisation reserved
+// ============================================================================
+
+// Unit of measure definition (mass / volume / count families per REV-10 / FBE-005).
+model UnitOfMeasure {
+  id          String   @id @default(cuid())
+  companyId   String
+  company     Company  @relation(fields: [companyId], references: [id], onDelete: Restrict)
+  code        String   // symbol, e.g. "kg", "L", "pcs", "drum"
+  name        String   // human label, e.g. "Kilogram", "Litre", "Pieces"
+  family      String   // "mass" | "volume" | "count"
+  isBase      Boolean  @default(false) // true if this is the base UoM for its family
+  active      Boolean  @default(true)  @map("active")
+  createdAt   DateTime @default(now()) @map("created_at")
+  updatedAt   DateTime @updatedAt      @map("updated_at")
+
+  fromConversions UnitConversion[] @relation("FromUom")
+  toConversions   UnitConversion[] @relation("ToUom")
+  baseItems       Item[]         @relation("BaseUom")
+  secondaryItems  Item[]         @relation("SecondaryUom")
+
+  @@unique([companyId, code])
+  @@index([companyId, family])
+  @@map("unit_of_measures")
+}
+
+// Normalised unit conversion (REV-10: replaces the JSON blob on Item).
+// Density-dependent conversions (isDensityDependent = true) use the item's
+// density rather than a fixed factor — they are NOT ordinary fixed factors.
+model UnitConversion {
+  id                 String   @id @default(cuid())
+  companyId          String
+  company            Company  @relation(fields: [companyId], references: [id], onDelete: Restrict)
+  itemId             String?  // null = standard conversion applicable to all items; set = item-specific
+  item               Item? @relation("ItemConversions", fields: [itemId], references: [id], onDelete: Cascade)
+  fromUomId          String
+  fromUom            UnitOfMeasure @relation("FromUom", fields: [fromUomId], references: [id], onDelete: Restrict)
+  toUomId            String
+  toUom              UnitOfMeasure @relation("ToUom", fields: [toUomId], references: [id], onDelete: Restrict)
+  factor             Decimal  @db.Decimal(12, 6) // multiplier: toUom = fromUom * factor
+  isDensityDependent Boolean  @default(false)   @map("is_density_dependent")
+  densityValue       Decimal? @db.Decimal(6, 4) // density used when isDensityDependent (kg/L)
+  effectiveFrom      DateTime @default(now())   @map("effective_from")
+  effectiveTo        DateTime? @map("effective_to")
+  status             String   @default("active") // active | suspended | retired
+  createdAt          DateTime @default(now())   @map("created_at")
+
+  @@index([companyId, fromUomId, toUomId])
+  @@index([companyId, itemId])
+  @@map("unit_conversions")
+}
+
+// Item master (PRD MD-001…007/009; types/erp.ts ItemMaster aligned).
+model Item {
+  id                String   @id @default(cuid())
+  companyId         String
+  company           Company  @relation(fields: [companyId], references: [id], onDelete: Restrict)
+  code              String   // unique per company
+  name              String
+  description       String?
+  type              String   // raw_material | packaging | semi_finished | finished_good | consumable | spare_part
+  category          String?
+  baseUomId         String
+  baseUom           UnitOfMeasure @relation("BaseUom", fields: [baseUomId], references: [id], onDelete: Restrict)
+  secondaryUomId    String?
+  secondaryUom      UnitOfMeasure? @relation("SecondaryUom", fields: [secondaryUomId], references: [id], onDelete: SetNull)
+  lifecycleStatus   String   @default("draft") // draft | active | blocked | obsolete | discontinued
+  reorderPoint      Decimal? @db.Decimal(12, 4) @map("reorder_point")
+  safetyStock       Decimal? @db.Decimal(12, 4) @map("safety_stock")
+  minOrderQty       Decimal? @db.Decimal(12, 4) @map("min_order_qty")
+  leadTimeDays      Int?     @map("lead_time_days")
+  shelfLifeDays     Int?     @map("shelf_life_days")
+  batchTracking     String   @default("none") // mandatory | optional | none
+  standardCost      Decimal? @db.Decimal(12, 2) @map("standard_cost")
+  preferredSupplierId String?
+  preferredSupplier Supplier? @relation(fields: [preferredSupplierId], references: [id], onDelete: SetNull)
+  storageWarehouseId String?
+  storageWarehouse   Warehouse? @relation(fields: [storageWarehouseId], references: [id], onDelete: SetNull)
+  storageLocationId  String?
+  storageLocation     Location? @relation(fields: [storageLocationId], references: [id], onDelete: SetNull)
+  activeConcentration Decimal? @db.Decimal(6, 4) @map("active_concentration") // e.g. 70% active SLES
+  density             Decimal? @db.Decimal(6, 4) // kg/L — used for density-dependent conversions
+  specVersion       String?
+  createdAt         DateTime @default(now())   @map("created_at")
+  updatedAt         DateTime @updatedAt        @map("updated_at")
+
+  conversions       UnitConversion[] @relation("ItemConversions")
+  preferredSupplierItems Supplier[] @relation("PreferredSupplier")
+  storageWarehouseItems Item[] @relation("StorageWarehouse")
+  @@unique([companyId, code])
+  @@index([companyId, type])
+  @@index([companyId, lifecycleStatus])
+  @@map("items")
+}
+
+// Warehouse (PRD WH-001…008; MD-009 lifecycle — soft status, no hard delete).
+model Warehouse {
+  id           String   @id @default(cuid())
+  companyId    String
+  company      Company  @relation(fields: [companyId], references: [id], onDelete: Restrict)
+  factoryId    String?
+  factory      Factory? @relation(fields: [factoryId], references: [id], onDelete: SetNull)
+  code         String   // unique per company
+  name         String
+  type         String   // raw_materials | finished_goods | packaging | quarantine | general | spares
+  totalCapacityM2 Decimal? @db.Decimal(10, 2) @map("total_capacity_m2")
+  manager      String?
+  status       String   @default("active") // active | blocked
+  isQuarantine Boolean  @default(false)   @map("is_quarantine")
+  createdAt    DateTime @default(now())   @map("created_at")
+  updatedAt    DateTime @updatedAt        @map("updated_at")
+
+  locations    Location[]
+
+  @@unique([companyId, code])
+  @@index([companyId, factoryId])
+  @@index([companyId, status])
+  @@map("warehouses")
+}
+
+// Warehouse location / bin (corrected hierarchy per REVIEW §3.1).
+// A location belongs to exactly one warehouse; parentLocation enables aisle/rack/shelf/bin tree.
+model Location {
+  id            String   @id @default(cuid())
+  companyId     String
+  company       Company  @relation(fields: [companyId], references: [id], onDelete: Restrict)
+  warehouseId   String
+  warehouse     Warehouse @relation(fields: [warehouseId], references: [id], onDelete: Restrict)
+  code          String   // e.g. "R-01-A-03" — unique within warehouse
+  parentId      String?
+  parent        Location? @relation("LocationHierarchy", fields: [parentId], references: [id], onDelete: SetNull)
+  children      Location[] @relation("LocationHierarchy")
+  zone          String?
+  aisle         String?
+  rack          String?
+  shelf         String?
+  bin           String?
+  maxWeightKg   Decimal? @db.Decimal(10, 3) @map("max_weight_kg")
+  isQuarantineArea Boolean  @default(false)   @map("is_quarantine_area")
+  status        String   @default("active") // active | blocked
+  createdAt     DateTime @default(now())   @map("created_at")
+  updatedAt     DateTime @updatedAt        @map("updated_at")
+
+  @@unique([companyId, warehouseId, code])
+  @@index([companyId, warehouseId])
+  @@index([companyId, parentId])
+  @@map("locations")
+  storedItems Item[] @relation("StorageLocation")
+}
+
+// Supplier directory (PRD PUR-001/004/006 minimal — no RFQ/quotes/landed cost).
+model Supplier {
+  id           String   @id @default(cuid())
+  companyId    String
+  company      Company  @relation(fields: [companyId], references: [id], onDelete: Restrict)
+  code         String   // unique per company
+  name         String
+  contactPerson String? @map("contact_person")
+  email        String?
+  phone        String?
+  address      String?
+  leadTimeDays Int?     @map("lead_time_days")
+  rating       Int?     // 1-5
+  status       String   @default("approved") // approved | under_review | blocked
+  currency     String?  // e.g. "ETB" (D-3 safe default: single currency)
+  createdAt    DateTime @default(now())   @map("created_at")
+  updatedAt    DateTime @updatedAt        @map("updated_at")
+
+  @@unique([companyId, code])
+  @@index([companyId, status])
+  @@map("suppliers")
+  preferredItems Item[] @relation("PreferredSupplier")
+}
+
+// Document sequence (REV-12: single entity, replaces duplicated NumberingSequence/DocumentSequence).
+model DocumentSequence {
+  id          String   @id @default(cuid())
+  companyId   String
+  company     Company  @relation(fields: [companyId], references: [id], onDelete: Restrict)
+  documentType String   // e.g. "item", "warehouse", "grn", "transfer", "adjustment"
+  prefix      String
+  nextValue   Int      @default(1) @map("next_value")
+  digitLength Int      @default(4) @map("digit_length")
+  periodKey   String?  // e.g. "2026-11" for monthly reset
+  createdAt   DateTime @default(now())   @map("created_at")
+  updatedAt   DateTime @updatedAt        @map("updated_at")
+
+  @@unique([companyId, documentType, periodKey])
+  @@map("document_sequences")
+}
+
+// Company settings (REV-25 business clock; D-3 currency).
+model CompanySettings {
+  id              String   @id @default(cuid())
+  companyId       String
+  company         Company  @relation(fields: [companyId], references: [id], onDelete: Restrict)
+  timeZone        String   @default("UTC")   @map("time_zone")
+  businessDayStart String? @map("business_day_start") // HH:MM
+  defaultCurrencyId String? @map("default_currency_id") // D-3: e.g. "ETB"
+  costingMethod   String?  @map("costing_method") // standard | fifo | weighted_average — reserved, not enforced
+  numberingPeriodPolicy String? @map("numbering_period_policy") // monthly | yearly | none
+  createdAt       DateTime @default(now())   @map("created_at")
+  updatedAt       DateTime @updatedAt        @map("updated_at")
+
+  @@unique([companyId])
+  @@map("company_settings")
+}
+
+// Fiscal period (BR-011 closed-period posting validation; configured even if not enforced yet).
+model FiscalPeriod {
+  id        String   @id @default(cuid())
+  companyId String
+  company   Company  @relation(fields: [companyId], references: [id], onDelete: Restrict)
+  periodKey String   // e.g. "2026-11"
+  startDate DateTime @map("start_date")
+  endDate   DateTime @map("end_date")
+  status    String   @default("open") // open | closed
+  createdAt DateTime @default(now())   @map("created_at")
+  updatedAt DateTime @updatedAt        @map("updated_at")
+
+  @@unique([companyId, periodKey])
+  @@map("fiscal_periods")
+}
+
+// Lot — immutable identity only (REV-11). Status lives on balance rows;
+// lot-wide blocks live in LotRestriction (B3a). certificateRef etc. are
+// receipt-time attributes, not mutable status.
+model Lot {
+  id               String   @id @default(cuid())
+  companyId        String
+  company          Company  @relation(fields: [companyId], references: [id], onDelete: Restrict)
+  itemId           String
+  item             Item     @relation(fields: [itemId], references: [id], onDelete: Restrict)
+  lotNumber        String   // unique per (company, item)
+  supplierLotNumber String? @map("supplier_lot_number")
+  receiptDate      DateTime? @map("receipt_date")
+  manufacturingDate DateTime? @map("manufacturing_date")
+  expiryDate       DateTime? @map("expiry_date")
+  certificateRef   String?  @map("certificate_ref")
+  createdAt        DateTime @default(now())   @map("created_at")
+
+  @@unique([companyId, itemId, lotNumber])
+  @@index([companyId, expiryDate])
+  @@map("lots")
+}
